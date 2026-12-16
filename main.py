@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """
-solana-washout-kestrel-20261217 — Two-tier washout dip bars-replay bot.
-Entry2 (01a27fed) FIXED: PROVEN PROTOCOL compliant.
+solana-washout-kestrel-20261217 — two-tier washout dip bars-replay bot.
+
+Protocol: agent-fun/bars-replay/v1 (official kit, FIX SESSION 3).
 
 Criterion 1: Net PnL above buy-and-hold baseline
 Criterion 2: At least 8 trades and max drawdown <= 25%
@@ -9,436 +10,508 @@ Criterion 2: At least 8 trades and max drawdown <= 25%
 Deterministic pure stdlib. No randomness, no time, no network.
 """
 
-import sys
 import json
 import math
+import sys
 from collections import deque
 
-# ─── Constants ──────────────────────────────────────────────────────────────
-ASSETS = ("FARTCOIN", "JITOSOL", "POPCAT", "RAY", "SOL", "WETH", "WIF")
+# ─── Strategy constants ─────────────────────────────────────────────────────
+SYMBOL = "SOL"
 TIER_A_LOOKBACK = 33
-TIER_A_DD_THRESH = -0.08      # -8%
+TIER_A_DD_THRESH = -0.08
 TIER_A_RSI_THRESH = 32
 TIER_B_LOOKBACK = 7
-TIER_B_DD_THRESH = -0.04      # -4%
+TIER_B_DD_THRESH = -0.04
 TIER_B_RSI_THRESH = 38
-TIER_B_RELAXED_DD_THRESH = -0.025   # -2.5% (trade floor)
+TIER_B_RELAXED_DD_THRESH = -0.025
 TIER_B_RELAXED_RSI_THRESH = 45
-MAX_CONCURRENT = 3
-BASE_STAKE_BPS = 2000         # 20%
-MAX_STAKE_BPS = 2500          # 25%
-MAX_TOTAL_EXPOSURE_BPS = 7500 # 75%
-TP_TIER_A = 0.09              # +9%
-TP_TIER_B = 0.06              # +6%
-TRAIL_ARM = 0.04              # +4%
-TRAIL_DIST = 0.025            # 2.5%
-HARD_STOP = -0.05             # -5%
-TIME_STOP = 36                # bars
-REENTRY_COOLDOWN = 6          # bars
+BASE_STAKE_BPS = 2000
+MAX_STAKE_BPS = 2500
+TP_TIER_A = 0.09
+TP_TIER_B = 0.06
+TRAIL_ARM = 0.04
+TRAIL_DIST = 0.025
+HARD_STOP = -0.05
+TIME_STOP = 36
+REENTRY_COOLDOWN = 6
 CRASH_GUARD_LOOKBACK = 6
-CRASH_GUARD_THRESH = -0.06    # median 6-bar < -6%
+CRASH_GUARD_THRESH = -0.06
 TRADE_FLOOR_BAR = 36
 MIN_TRADES_FOR_FLOOR = 8
-DD_BRAKE_1 = -0.10            # -10% -> halve stakes
-DD_BRAKE_2 = -0.18            # -18% -> flat
-FEE_PER_SIDE = 0.0025         # 0.25%
+DD_BRAKE_1_BPS = -1000
+DD_BRAKE_2_BPS = -1800
 MIN_HOLD_BARS = 3
-MAX_ORDERS_PER_BATCH = 8
-MAX_SLIPPAGE_BPS = 150
 
-# ─── State ──────────────────────────────────────────────────────────────────
+DEFAULT_MAX_OPEN_POSITIONS = 3
+DEFAULT_MAX_ORDERS_PER_BAR = 8
+DEFAULT_MAX_WEIGHT_BPS = 2500
+DEFAULT_SLIPPAGE_BPS = 150
+PHANTOM_FILL_GRACE_BATCHES = 3
+SELL_RETRY_BATCHES = 3
+
+
+def parse_int(value, default=0):
+    """Parse an official integer or integer-string without accepting bools."""
+    if isinstance(value, bool):
+        return default
+    if isinstance(value, int):
+        return value
+    if isinstance(value, str):
+        try:
+            return int(value, 10)
+        except ValueError:
+            return default
+    return default
+
+
+def parse_price(value):
+    """Official prices are integer decimal strings at the symbol's price scale."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return float(value)
+    if isinstance(value, str):
+        try:
+            return float(int(value, 10))
+        except ValueError:
+            return None
+    return None
+
+
 class State:
     def __init__(self):
-        # per-asset close history
-        self.closes = {a: deque(maxlen=TIER_A_LOOKBACK) for a in ASSETS}
-        # positions: asset -> dict with entry_price, entry_bar, tier, high_water, trailing_active, cooldown_until
-        self.positions = {}
-        # equity tracking
-        self.equity_peak = 1.0
-        self.current_equity = 1.0
-        self.starting_equity = 1.0
-        self.cash_known = False
-        self.cash_usdc = 0
-        # trade counting
-        self.trades_completed = 0
-        self.bar_index = 0
-        # client_id counter
+        self.closes = deque(maxlen=TIER_A_LOOKBACK + 1)
+        self.position = None
+        self.cash_quote_units = 0
+        self.equity_quote_units = 0
+        self.starting_equity = None
+        self.equity_peak = None
         self.client_counter = 0
-        # crash guard state
+        self.bar_index = 0
+        self.trades_completed = 0
         self.crash_guard_active = False
-        # drawdown brake state
-        self.dd_brake_level = 0  # 0=normal, 1=halved, 2=flat
-        # trade floor tracking
+        self.dd_brake_level = 0
         self.floor_cooldown_until = 0
+        self.held_qty = 0
+        self.caps = {
+            "max_open_positions": DEFAULT_MAX_OPEN_POSITIONS,
+            "max_orders_per_bar": DEFAULT_MAX_ORDERS_PER_BAR,
+            "max_weight_bps": DEFAULT_MAX_WEIGHT_BPS,
+            "shorts": False,
+            "leverage": False,
+        }
+        self.fees = {
+            "fee_bps": 25,
+            "slippage_bps": DEFAULT_SLIPPAGE_BPS,
+            "min_notional_quote_units": "0",
+        }
+        self.warmup_bars = 0
+        self.symbol_scales = {}
 
-state = State()
+    def reset(self):
+        self.__init__()
 
-# ─── Helpers ────────────────────────────────────────────────────────────────
 
-def get_asset_key(bar: dict) -> str | None:
-    for k in ("asset", "symbol", "mint", "name"):
-        v = bar.get(k)
-        if v and isinstance(v, str):
-            v_upper = v.upper()
-            if v_upper in ASSETS:
-                return v_upper
-    return None
+STATE = State()
 
-def get_close(bar: dict) -> float | None:
-    for k in ("close", "c", "price"):
-        v = bar.get(k)
-        if v is not None:
-            try:
-                return float(v)
-            except (ValueError, TypeError):
+
+def next_client_id():
+    """Official client IDs are unique and match [A-Za-z0-9-][A-Za-z0-9_-]{0,63}."""
+    STATE.client_counter += 1
+    return "o{}".format(STATE.client_counter)
+
+
+def parse_hello(msg):
+    """Store protocol limits and symbol scales; a hello never receives a reply."""
+    caps = msg.get("caps")
+    if isinstance(caps, dict):
+        STATE.caps["max_open_positions"] = max(
+            0, parse_int(caps.get("max_open_positions"), DEFAULT_MAX_OPEN_POSITIONS)
+        )
+        STATE.caps["max_orders_per_bar"] = max(
+            0, parse_int(caps.get("max_orders_per_bar"), DEFAULT_MAX_ORDERS_PER_BAR)
+        )
+        STATE.caps["max_weight_bps"] = max(
+            0, parse_int(caps.get("max_weight_bps"), DEFAULT_MAX_WEIGHT_BPS)
+        )
+        STATE.caps["shorts"] = bool(caps.get("shorts", False))
+        STATE.caps["leverage"] = bool(caps.get("leverage", False))
+
+    fees = msg.get("fees")
+    if isinstance(fees, dict):
+        STATE.fees["fee_bps"] = max(0, parse_int(fees.get("fee_bps"), 25))
+        STATE.fees["slippage_bps"] = min(
+            10000, max(0, parse_int(fees.get("slippage_bps"), DEFAULT_SLIPPAGE_BPS))
+        )
+        STATE.fees["min_notional_quote_units"] = str(
+            max(0, parse_int(fees.get("min_notional_quote_units"), 0))
+        )
+
+    warmup = parse_int(msg.get("warmup_bars"), 0)
+    STATE.warmup_bars = max(0, warmup)
+
+    symbols = msg.get("symbols")
+    if isinstance(symbols, list):
+        for item in symbols:
+            if not isinstance(item, dict):
                 continue
-    return None
-
-def get_account_cash(msg: dict) -> tuple[bool, int]:
-    """Returns (cash_known, cash_usdc_micro)."""
-    acct = msg.get("account") or msg.get("state") or {}
-    for k in ("cash_usdc", "cash", "cash_lamports", "equity"):
-        v = acct.get(k)
-        if v is not None:
-            try:
-                # assume micro-USDC if large, else USDC
-                fv = float(v)
-                if fv > 1e6:
-                    return True, int(fv)
-                else:
-                    return True, int(fv * 1_000_000)
-            except (ValueError, TypeError):
+            symbol = item.get("symbol")
+            if not isinstance(symbol, str) or not symbol:
                 continue
-    return False, 0
+            STATE.symbol_scales[symbol] = {
+                "mint": item.get("mint"),
+                "price_scale": parse_int(item.get("price_scale"), 0),
+                "qty_scale": parse_int(item.get("qty_scale"), 0),
+            }
 
-def compute_rsi(closes: deque, period: int = 14) -> float | None:
+
+def parse_account(msg):
+    """Read the official quote-unit cash, equity, and SOL held quantity."""
+    account = msg.get("account")
+    if not isinstance(account, dict):
+        account = {}
+    cash = max(0, parse_int(account.get("cash_quote_units"), 0))
+    equity = max(0, parse_int(account.get("equity_quote_units"), 0))
+    held_qty = 0
+    positions = account.get("positions")
+    if isinstance(positions, list):
+        for position in positions:
+            if not isinstance(position, dict) or position.get("symbol") != SYMBOL:
+                continue
+            qty = max(0, parse_int(position.get("qty"), 0))
+            if qty > held_qty:
+                held_qty = qty
+    return cash, equity, held_qty
+
+
+def update_close_history(msg):
+    bars = msg.get("bars")
+    if not isinstance(bars, list):
+        return
+    for bar in bars:
+        if not isinstance(bar, dict) or bar.get("symbol") != SYMBOL:
+            continue
+        close = parse_price(bar.get("c"))
+        if close is not None and close > 0:
+            STATE.closes.append(close)
+
+
+def compute_rsi(closes, period=14):
     if len(closes) < period + 1:
         return None
     gains = 0.0
     losses = 0.0
-    arr = list(closes)
-    for i in range(-period, 0):
-        chg = arr[i] - arr[i-1]
-        if chg >= 0:
-            gains += chg
+    values = list(closes)
+    for index in range(-period, 0):
+        change = values[index] - values[index - 1]
+        if change >= 0:
+            gains += change
         else:
-            losses -= chg
-    avg_gain = gains / period
-    avg_loss = losses / period
-    if avg_loss == 0:
+            losses -= change
+    if losses == 0:
         return 100.0
-    rs = avg_gain / avg_loss
-    return 100.0 - (100.0 / (1.0 + rs))
+    return 100.0 - (100.0 / (1.0 + gains / losses))
 
-def compute_return(closes: deque, lookback: int) -> float | None:
+
+def compute_return(closes, lookback):
     if len(closes) < lookback + 1:
         return None
-    return (closes[-1] - closes[-lookback-1]) / closes[-lookback-1]
+    base = closes[-lookback - 1]
+    if base <= 0:
+        return None
+    return (closes[-1] - base) / base
 
-def compute_drawdown_from_high(closes: deque, lookback: int) -> float | None:
+
+def compute_drawdown_from_high(closes, lookback):
     if len(closes) < lookback:
         return None
     high = max(list(closes)[-lookback:])
-    if high == 0:
+    if high <= 0:
         return None
     return (closes[-1] - high) / high
 
-def median_6bar_return() -> float | None:
-    """Median 6-bar return across all assets with enough history."""
-    rets = []
-    for a in ASSETS:
-        cl = state.closes[a]
-        if len(cl) >= CRASH_GUARD_LOOKBACK + 1:
-            r = (cl[-1] - cl[-CRASH_GUARD_LOOKBACK-1]) / cl[-CRASH_GUARD_LOOKBACK-1]
-            rets.append(r)
-    if not rets:
-        return None
-    rets.sort()
-    n = len(rets)
-    if n % 2 == 1:
-        return rets[n//2]
-    return (rets[n//2 - 1] + rets[n//2]) / 2.0
 
-def next_client_id() -> str:
-    state.client_counter += 1
-    return f"cid_{state.client_counter:06d}"
-
-def stake_bps_for_tier(tier: str, depth_rank: int, total_candidates: int) -> int:
-    """Scale stake by depth rank (1=deepest). Halved if dd_brake_level==1."""
-    base = BASE_STAKE_BPS + (MAX_STAKE_BPS - BASE_STAKE_BPS) * (1.0 - (depth_rank - 1) / max(1, total_candidates - 1))
-    base = int(round(base))
-    if state.dd_brake_level == 1:
-        base //= 2
-    elif state.dd_brake_level >= 2:
-        return 0
-    return min(base, MAX_STAKE_BPS)
-
-def update_equity_peak_and_brakes():
-    if state.current_equity > state.equity_peak:
-        state.equity_peak = state.current_equity
-    dd = (state.current_equity - state.equity_peak) / state.equity_peak
-    if dd <= DD_BRAKE_2:
-        state.dd_brake_level = 2
-    elif dd <= DD_BRAKE_1:
-        state.dd_brake_level = 1
+def update_equity_and_brakes(equity):
+    if equity <= 0:
+        return
+    STATE.equity_quote_units = equity
+    if STATE.starting_equity is None:
+        STATE.starting_equity = equity
+    if STATE.equity_peak is None or equity > STATE.equity_peak:
+        STATE.equity_peak = equity
+    peak = STATE.equity_peak
+    drawdown_bps = ((equity - peak) * 10000) // peak if peak > 0 else 0
+    if drawdown_bps <= DD_BRAKE_2_BPS:
+        STATE.dd_brake_level = 2
+    elif drawdown_bps <= DD_BRAKE_1_BPS:
+        STATE.dd_brake_level = 1
     else:
-        state.dd_brake_level = 0
+        STATE.dd_brake_level = 0
 
-def check_exit_conditions(asset: str, pos: dict, current_price: float) -> str | None:
-    """Returns exit reason or None."""
-    entry = pos["entry_price"]
-    tier = pos["tier"]
-    bars_held = state.bar_index - pos["entry_bar"]
-    
-    # Hard stop (immediate, no min hold)
-    ret = (current_price - entry) / entry
-    if ret <= HARD_STOP:
+
+def update_crash_guard():
+    if len(STATE.closes) < CRASH_GUARD_LOOKBACK + 1:
+        STATE.crash_guard_active = False
+        return
+    result = compute_return(STATE.closes, CRASH_GUARD_LOOKBACK)
+    STATE.crash_guard_active = result is not None and result < CRASH_GUARD_THRESH
+
+
+def clear_position():
+    STATE.position = None
+
+
+def adopt_external_position(held_qty):
+    """Reconcile an authoritative account position that predates local state."""
+    if held_qty <= 0 or STATE.position is not None or not STATE.closes:
+        return
+    entry = STATE.closes[-1]
+    STATE.position = {
+        "entry_price": entry,
+        "entry_bar": STATE.bar_index,
+        "tier": "B",
+        "high_water": entry,
+        "trailing_active": False,
+        "trail_price": None,
+        "pending_buy": False,
+        "held_seen": True,
+        "sell_pending": False,
+        "sell_wait_batches": 0,
+    }
+
+
+def reconcile_positions(held_qty):
+    """Reconcile pending fills, actual holdings, and delayed sell retries."""
+    STATE.held_qty = held_qty
+    position = STATE.position
+    if position is None:
+        adopt_external_position(held_qty)
+        return
+
+    if held_qty > 0:
+        position["pending_buy"] = False
+        position["held_seen"] = True
+        if position.get("sell_pending"):
+            position["sell_wait_batches"] = position.get("sell_wait_batches", 0) + 1
+        return
+
+    if position.get("sell_pending"):
+        # A zero authoritative quantity confirms that the sell filled.
+        clear_position()
+        return
+
+    if position.get("pending_buy"):
+        position["pending_buy_batches"] = position.get("pending_buy_batches", 0) + 1
+        if position["pending_buy_batches"] >= PHANTOM_FILL_GRACE_BATCHES:
+            # No account quantity three batches later means the buy was rejected.
+            clear_position()
+        return
+
+    if position.get("held_seen"):
+        # The account no longer reports the position (external close or liquidation).
+        clear_position()
+
+
+def check_exit_conditions(position, current_price):
+    entry = position["entry_price"]
+    tier = position["tier"]
+    bars_held = STATE.bar_index - position["entry_bar"]
+    result = (current_price - entry) / entry
+
+    if result <= HARD_STOP:
         return "hard_stop"
-    
-    # Min hold for other exits
     if bars_held < MIN_HOLD_BARS:
         return None
-    
-    # Update high water
-    if current_price > pos.get("high_water", entry):
-        pos["high_water"] = current_price
-    
-    # Take profit
-    tp = TP_TIER_A if tier == "A" else TP_TIER_B
-    if ret >= tp:
+
+    if current_price > position.get("high_water", entry):
+        position["high_water"] = current_price
+
+    take_profit = TP_TIER_A if tier == "A" else TP_TIER_B
+    if result >= take_profit:
         return "take_profit"
-    
-    # Trailing stop
-    if not pos.get("trailing_active", False):
-        if ret >= TRAIL_ARM:
-            pos["trailing_active"] = True
-            pos["trail_price"] = current_price * (1.0 - TRAIL_DIST)
+
+    if not position.get("trailing_active", False):
+        if result >= TRAIL_ARM:
+            position["trailing_active"] = True
+            position["trail_price"] = current_price * (1.0 - TRAIL_DIST)
     else:
-        # Update trail
-        new_trail = current_price * (1.0 - TRAIL_DIST)
-        if new_trail > pos["trail_price"]:
-            pos["trail_price"] = new_trail
-        if current_price <= pos["trail_price"]:
+        trail_price = current_price * (1.0 - TRAIL_DIST)
+        if trail_price > position["trail_price"]:
+            position["trail_price"] = trail_price
+        if current_price <= position["trail_price"]:
             return "trailing_stop"
-    
-    # Time stop
+
     if bars_held >= TIME_STOP:
         return "time_stop"
-    
     return None
 
-def generate_sell_order(asset: str, reason: str) -> dict:
-    pos = state.positions[asset]
-    client_id = next_client_id()
-    # Use target_weight_bps = 0 to close position
-    return {
-        "asset": asset,
-        "symbol": asset,
-        "side": "sell",
-        "client_id": client_id,
-        "target_weight_bps": 0,
-        "max_slippage_bps": MAX_SLIPPAGE_BPS,
-    }
 
-def generate_buy_order(asset: str, stake_bps: int) -> dict:
-    client_id = next_client_id()
-    order = {
-        "asset": asset,
-        "symbol": asset,
-        "side": "buy",
-        "client_id": client_id,
-        "max_slippage_bps": MAX_SLIPPAGE_BPS,
-    }
-    if state.cash_known and state.cash_usdc > 0:
-        notional = (state.cash_usdc * stake_bps) // 10000
-        order["quote_usdc"] = str(notional)
-        order["notional_usdc"] = str(notional)
+def stake_bps_for_tier(tier, relaxed=False):
+    stake = MAX_STAKE_BPS if tier == "A" else BASE_STAKE_BPS
+    if STATE.dd_brake_level == 1:
+        stake //= 2
+    elif STATE.dd_brake_level >= 2:
+        return 0
+    if relaxed:
+        stake //= 2
+    return min(stake, MAX_STAKE_BPS)
+
+
+def choose_entry():
+    """Return (tier, relaxed, depth) for a SOL Tier A/B washout signal."""
+    closes = STATE.closes
+    rsi = compute_rsi(closes, 14)
+    relaxed = (
+        STATE.bar_index >= TRADE_FLOOR_BAR
+        and STATE.trades_completed < MIN_TRADES_FOR_FLOOR
+        and STATE.floor_cooldown_until <= STATE.bar_index
+    )
+
+    tier_a_depth = compute_drawdown_from_high(closes, TIER_A_LOOKBACK)
+    if (
+        tier_a_depth is not None
+        and tier_a_depth <= TIER_A_DD_THRESH
+        and rsi is not None
+        and rsi <= TIER_A_RSI_THRESH
+    ):
+        return "A", False, tier_a_depth
+
+    tier_b_depth = compute_return(closes, TIER_B_LOOKBACK)
+    threshold = TIER_B_RELAXED_DD_THRESH if relaxed else TIER_B_DD_THRESH
+    rsi_threshold = TIER_B_RELAXED_RSI_THRESH if relaxed else TIER_B_RSI_THRESH
+    stabilized = len(closes) >= 2 and closes[-1] > closes[-2]
+    if (
+        tier_b_depth is not None
+        and tier_b_depth <= threshold
+        and (rsi is None or rsi <= rsi_threshold)
+        and (stabilized or relaxed)
+    ):
+        return "B", relaxed, tier_b_depth
+    return None
+
+
+def build_order(side, qty=None, notional=None):
+    """Construct and validate one official order with exactly five keys."""
+    if side == "buy":
+        order = {
+            "side": "buy",
+            "client_id": next_client_id(),
+            "symbol": SYMBOL,
+            "notional_quote_units": str(int(notional)),
+            "max_slippage_bps": int(STATE.fees["slippage_bps"]),
+        }
     else:
-        order["target_weight_bps"] = stake_bps
+        order = {
+            "side": "sell",
+            "client_id": next_client_id(),
+            "symbol": SYMBOL,
+            "qty": str(int(qty)),
+            "max_slippage_bps": int(STATE.fees["slippage_bps"]),
+        }
+    allowed = {
+        "side",
+        "client_id",
+        "symbol",
+        "notional_quote_units",
+        "max_slippage_bps",
+    } if side == "buy" else {
+        "side",
+        "client_id",
+        "symbol",
+        "qty",
+        "max_slippage_bps",
+    }
+    if set(order) != allowed:
+        raise ValueError("invalid official order shape")
     return order
 
-# ─── Main Loop ──────────────────────────────────────────────────────────────
 
-def process_batch(msg: dict) -> dict:
-    # seq echoes msg.get("seq") EXACTLY (no default 0, no auto-increment)
+def process_batch(msg):
     seq = msg.get("seq")
     orders = []
-    
     try:
-        # Update cash knowledge
-        cash_known, cash_usdc = get_account_cash(msg)
-        if cash_known:
-            state.cash_known = True
-            state.cash_usdc = cash_usdc
-        
-        # Parse bars defensively
-        bars = msg.get("bars") or msg.get("events") or msg.get("marks") or []
-        if isinstance(bars, dict):
-            bars = list(bars.values())
-        
-        # Update close histories
-        for bar in bars:
-            asset = get_asset_key(bar)
-            if not asset:
-                continue
-            close = get_close(bar)
-            if close is not None and close > 0:
-                state.closes[asset].append(close)
-        
-        state.bar_index += 1
-        
-        # Update equity from positions (mark-to-market using last close)
-        update_equity_peak_and_brakes()
-        
-        # Crash guard check
-        med6 = median_6bar_return()
-        state.crash_guard_active = med6 is not None and med6 < CRASH_GUARD_THRESH
-        
-        # Process exits first
-        assets_to_sell = []
-        for asset, pos in list(state.positions.items()):
-            cl = state.closes[asset]
-            if not cl:
-                continue
-            current_price = cl[-1]
-            exit_reason = check_exit_conditions(asset, pos, current_price)
-            if exit_reason:
-                assets_to_sell.append((asset, exit_reason))
-        
-        for asset, reason in assets_to_sell:
-            orders.append(generate_sell_order(asset, reason))
-            # Set cooldown
-            state.positions[asset]["cooldown_until"] = state.bar_index + REENTRY_COOLDOWN
-            state.trades_completed += 1
-            del state.positions[asset]
-        
-        # Skip new entries if crash guard or flat brake
-        if state.crash_guard_active or state.dd_brake_level >= 2:
-            pass  # no new buys
-        else:
-            # Build candidates
-            candidates_a = []  # (asset, depth_score)
-            candidates_b = []  # (asset, depth_score)
-            
-            for asset in ASSETS:
-                cl = state.closes[asset]
-                if asset in state.positions:
-                    continue
-                # Cooldown check
-                pos_info = state.positions.get(asset, {})
-                if pos_info.get("cooldown_until", 0) > state.bar_index:
-                    continue
-                
-                # Tier A: deep washout - needs TIER_A_LOOKBACK bars + 1 for drawdown
-                if len(cl) >= TIER_A_LOOKBACK + 1:
-                    rsi14 = compute_rsi(cl, 14)
-                    if rsi14 is not None:
-                        dd33 = compute_drawdown_from_high(cl, TIER_A_LOOKBACK)
-                        if dd33 is not None and dd33 <= TIER_A_DD_THRESH and rsi14 <= TIER_A_RSI_THRESH:
-                            # depth = more negative = deeper
-                            candidates_a.append((asset, dd33))
-                
-                # Tier B: dip - needs TIER_B_LOOKBACK bars + 1 for return, 15 bars for RSI
-                if len(cl) >= TIER_B_LOOKBACK + 1:
-                    ret7 = compute_return(cl, TIER_B_LOOKBACK)
-                    rsi14 = compute_rsi(cl, 14)
-                    # Stabilization gate: last close > prior close
-                    stabilized = len(cl) >= 2 and cl[-1] > cl[-2]
-                    
-                    # Check if trade floor relaxation applies
-                    use_relaxed = (state.bar_index >= TRADE_FLOOR_BAR and 
-                                  state.trades_completed < MIN_TRADES_FOR_FLOOR)
-                    
-                    dd_thresh = TIER_B_RELAXED_DD_THRESH if use_relaxed else TIER_B_DD_THRESH
-                    rsi_thresh = TIER_B_RELAXED_RSI_THRESH if use_relaxed else TIER_B_RSI_THRESH
-                    
-                    # RSI gate: if rsi14 is None (short history), skip RSI check
-                    rsi_ok = (rsi14 is None) or (rsi14 <= rsi_thresh)
-                    
-                    if ret7 is not None and ret7 <= dd_thresh and rsi_ok:
-                        # Tier B requires stabilization unless relaxed
-                        if stabilized or use_relaxed:
-                            candidates_b.append((asset, ret7))
-            
-            # Sort deepest first (most negative)
-            candidates_a.sort(key=lambda x: x[1])
-            candidates_b.sort(key=lambda x: x[1])
-            
-            # Combine: Tier A first, then Tier B
-            all_candidates = [("A", a, d) for a, d in candidates_a] + [("B", a, d) for a, d in candidates_b]
-            
-            # Select up to MAX_CONCURRENT - current positions
-            slots = MAX_CONCURRENT - len(state.positions)
-            selected = all_candidates[:slots]
-            
-            for idx, (tier, asset, depth) in enumerate(selected):
-                stake = stake_bps_for_tier(tier, idx + 1, len(selected))
-                if stake > 0:
-                    orders.append(generate_buy_order(asset, stake))
-                    state.positions[asset] = {
-                        "entry_price": state.closes[asset][-1],
-                        "entry_bar": state.bar_index,
+        STATE.bar_index += 1
+        cash, equity, held_qty = parse_account(msg)
+        STATE.cash_quote_units = cash
+        update_close_history(msg)
+        update_equity_and_brakes(equity)
+        update_crash_guard()
+        reconcile_positions(held_qty)
+
+        # Warmup batches must still build history, but every warmup order is rejected.
+        if not isinstance(seq, int) or seq < STATE.warmup_bars:
+            return {"type": "reply", "seq": seq, "orders": []}
+
+        # Exits use only the authoritative held quantity.
+        position = STATE.position
+        if (
+            position is not None
+            and held_qty > 0
+            and not position.get("sell_pending")
+            and STATE.closes
+        ):
+            reason = check_exit_conditions(position, STATE.closes[-1])
+            if reason is not None:
+                orders.append(build_order("sell", qty=held_qty))
+                position["sell_pending"] = True
+                position["sell_wait_batches"] = 0
+                position["last_exit_reason"] = reason
+                STATE.trades_completed += 1
+
+        # Entries require no live/pending position and available protocol caps.
+        may_enter = (
+            STATE.position is None
+            and held_qty == 0
+            and not STATE.crash_guard_active
+            and STATE.dd_brake_level < 2
+            and STATE.caps["max_open_positions"] > 0
+            and STATE.caps["max_orders_per_bar"] > 0
+            and STATE.caps["max_weight_bps"] > 0
+        )
+        if may_enter:
+            signal = choose_entry()
+            if signal is not None:
+                tier, relaxed, depth = signal
+                stake_bps = stake_bps_for_tier(tier, relaxed)
+                stake_bps = min(stake_bps, STATE.caps["max_weight_bps"])
+                desired = (STATE.equity_quote_units * stake_bps) // 10000
+                weight_cap = (
+                    STATE.equity_quote_units * STATE.caps["max_weight_bps"]
+                ) // 10000
+                committed = sum(
+                    int(order["notional_quote_units"])
+                    for order in orders
+                    if order["side"] == "buy"
+                )
+                cash_available = max(0, STATE.cash_quote_units - committed)
+                notional = min(desired, weight_cap, cash_available)
+                minimum = parse_int(STATE.fees["min_notional_quote_units"], 0)
+                if notional >= minimum and notional > 0:
+                    orders.append(build_order("buy", notional=notional))
+                    entry = STATE.closes[-1]
+                    STATE.position = {
+                        "entry_price": entry,
+                        "entry_bar": STATE.bar_index,
                         "tier": tier,
-                        "high_water": state.closes[asset][-1],
+                        "high_water": entry,
                         "trailing_active": False,
-                        "cooldown_until": 0,
+                        "trail_price": None,
+                        "pending_buy": True,
+                        "pending_buy_batches": 0,
+                        "held_seen": False,
+                        "sell_pending": False,
+                        "sell_wait_batches": 0,
                     }
-            
-            # Trade floor: from bar 36, if trades_so_far < 8, buy deepest 7-bar dip asset
-            # (most negative 7-bar return, RSI<=50 or no RSI gate if history short) half stake, cooldown 4 bars, until 8
-            if (state.bar_index >= TRADE_FLOOR_BAR and 
-                state.trades_completed < MIN_TRADES_FOR_FLOOR and
-                state.floor_cooldown_until <= state.bar_index and
-                len(state.positions) < MAX_CONCURRENT):
-                
-                # Find deepest 7-bar dip among all assets not in position and not in cooldown
-                floor_candidates = []
-                for asset in ASSETS:
-                    if asset in state.positions:
-                        continue
-                    pos_info = state.positions.get(asset, {})
-                    if pos_info.get("cooldown_until", 0) > state.bar_index:
-                        continue
-                    cl = state.closes[asset]
-                    if len(cl) < TIER_B_LOOKBACK + 1:
-                        continue
-                    ret7 = compute_return(cl, TIER_B_LOOKBACK)
-                    if ret7 is None:
-                        continue
-                    rsi14 = compute_rsi(cl, 14)
-                    # RSI<=50 or no RSI gate if history short (rsi14 is None means short history)
-                    if rsi14 is not None and rsi14 > 50:
-                        continue
-                    floor_candidates.append((asset, ret7))
-                
-                if floor_candidates:
-                    # Sort by most negative return (deepest dip)
-                    floor_candidates.sort(key=lambda x: x[1])
-                    asset, ret7 = floor_candidates[0]
-                    # Half stake
-                    stake = stake_bps_for_tier("B", 1, 1) // 2
-                    if stake > 0:
-                        orders.append(generate_buy_order(asset, stake))
-                        state.positions[asset] = {
-                            "entry_price": state.closes[asset][-1],
-                            "entry_bar": state.bar_index,
-                            "tier": "B",
-                            "high_water": state.closes[asset][-1],
-                            "trailing_active": False,
-                            "cooldown_until": 0,
-                        }
-                        state.floor_cooldown_until = state.bar_index + 4  # cooldown 4 bars
-        
-        # Cap orders
-        if len(orders) > MAX_ORDERS_PER_BATCH:
-            orders = orders[:MAX_ORDERS_PER_BATCH]
-    
+                    if relaxed:
+                        STATE.floor_cooldown_until = STATE.bar_index + 4
+
+        max_orders = STATE.caps["max_orders_per_bar"]
+        orders = orders[:max_orders]
     except Exception:
-        # Never crash: return empty orders on any error
+        # A valid batch always receives exactly one protocol-shaped reply.
         orders = []
-    
-    # Reply MUST include "type":"reply" and seq echoed exactly
     return {"type": "reply", "seq": seq, "orders": orders}
+
 
 def main():
     for line in sys.stdin:
@@ -447,27 +520,22 @@ def main():
             continue
         try:
             msg = json.loads(line)
-        except json.JSONDecodeError:
+        except (json.JSONDecodeError, TypeError):
             continue
-        
-        # Guard: msg must be a dict
         if not isinstance(msg, dict):
             continue
-        
-        mtype = msg.get("type") or msg.get("message_type") or ""
-        
-        if mtype == "hello":
-            # No reply
-            continue
-        elif mtype == "batch":
+
+        message_type = msg.get("type")
+        if message_type == "hello":
+            parse_hello(msg)
+        elif message_type == "batch":
             reply = process_batch(msg)
             sys.stdout.write(json.dumps(reply, separators=(",", ":")) + "\n")
             sys.stdout.flush()
-        elif mtype == "done":
-            sys.exit(0)
-        else:
-            # Unknown type -> no reply
-            continue
+        elif message_type == "done":
+            return
+        # Unknown types receive no reply.
+
 
 if __name__ == "__main__":
     main()
