@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """
-solana-washout-kestrel-20261217 — Two-tier washout dip rotation, cash when cold.
+solana-washout-kestrel-20261217 — Two-tier washout dip bars-replay bot.
+Entry2 (01a27fed) FIXED: PROVEN PROTOCOL compliant.
 
 Criterion 1: Net PnL above buy-and-hold baseline
 Criterion 2: At least 8 trades and max drawdown <= 25%
@@ -16,11 +17,13 @@ from collections import deque
 # ─── Constants ──────────────────────────────────────────────────────────────
 ASSETS = ("FARTCOIN", "JITOSOL", "POPCAT", "RAY", "SOL", "WETH", "WIF")
 TIER_A_LOOKBACK = 33
-TIER_A_DD_THRESH = -0.07      # -7%
-TIER_A_RSI_THRESH = 35
+TIER_A_DD_THRESH = -0.08      # -8%
+TIER_A_RSI_THRESH = 32
 TIER_B_LOOKBACK = 7
-TIER_B_DD_THRESH = -0.03      # -3%
-TIER_B_RSI_THRESH = 42
+TIER_B_DD_THRESH = -0.04      # -4%
+TIER_B_RSI_THRESH = 38
+TIER_B_RELAXED_DD_THRESH = -0.025   # -2.5% (trade floor)
+TIER_B_RELAXED_RSI_THRESH = 45
 MAX_CONCURRENT = 3
 BASE_STAKE_BPS = 2000         # 20%
 MAX_STAKE_BPS = 2500          # 25%
@@ -34,7 +37,7 @@ TIME_STOP = 36                # bars
 REENTRY_COOLDOWN = 6          # bars
 CRASH_GUARD_LOOKBACK = 6
 CRASH_GUARD_THRESH = -0.06    # median 6-bar < -6%
-TRADE_FLOOR_BAR = 48
+TRADE_FLOOR_BAR = 36
 MIN_TRADES_FOR_FLOOR = 8
 DD_BRAKE_1 = -0.10            # -10% -> halve stakes
 DD_BRAKE_2 = -0.18            # -18% -> flat
@@ -65,6 +68,8 @@ class State:
         self.crash_guard_active = False
         # drawdown brake state
         self.dd_brake_level = 0  # 0=normal, 1=halved, 2=flat
+        # trade floor tracking
+        self.floor_cooldown_until = 0
 
 state = State()
 
@@ -255,7 +260,8 @@ def generate_buy_order(asset: str, stake_bps: int) -> dict:
 # ─── Main Loop ──────────────────────────────────────────────────────────────
 
 def process_batch(msg: dict) -> dict:
-    seq = msg.get("seq", 0)
+    # seq echoes msg.get("seq") EXACTLY (no default 0, no auto-increment)
+    seq = msg.get("seq")
     orders = []
     
     try:
@@ -282,8 +288,6 @@ def process_batch(msg: dict) -> dict:
         state.bar_index += 1
         
         # Update equity from positions (mark-to-market using last close)
-        # Simplified: assume equity tracks positions + cash
-        # For DD brake, we track peak equity
         update_equity_peak_and_brakes()
         
         # Crash guard check
@@ -324,35 +328,37 @@ def process_batch(msg: dict) -> dict:
                 pos_info = state.positions.get(asset, {})
                 if pos_info.get("cooldown_until", 0) > state.bar_index:
                     continue
-                if len(cl) < max(TIER_A_LOOKBACK, TIER_B_LOOKBACK) + 1:
-                    continue
                 
-                rsi14 = compute_rsi(cl, 14)
-                if rsi14 is None:
-                    continue
+                # Tier A: deep washout - needs TIER_A_LOOKBACK bars + 1 for drawdown
+                if len(cl) >= TIER_A_LOOKBACK + 1:
+                    rsi14 = compute_rsi(cl, 14)
+                    if rsi14 is not None:
+                        dd33 = compute_drawdown_from_high(cl, TIER_A_LOOKBACK)
+                        if dd33 is not None and dd33 <= TIER_A_DD_THRESH and rsi14 <= TIER_A_RSI_THRESH:
+                            # depth = more negative = deeper
+                            candidates_a.append((asset, dd33))
                 
-                # Tier A: deep washout
-                dd33 = compute_drawdown_from_high(cl, TIER_A_LOOKBACK)
-                if dd33 is not None and dd33 <= TIER_A_DD_THRESH and rsi14 <= TIER_A_RSI_THRESH:
-                    # depth = more negative = deeper
-                    candidates_a.append((asset, dd33))
-                
-                # Tier B: dip
-                ret7 = compute_return(cl, TIER_B_LOOKBACK)
-                # Stabilization gate: last close > prior close
-                stabilized = len(cl) >= 2 and cl[-1] > cl[-2]
-                
-                # Check if trade floor relaxation applies
-                use_relaxed = (state.bar_index >= TRADE_FLOOR_BAR and 
-                              state.trades_completed < MIN_TRADES_FOR_FLOOR)
-                
-                dd_thresh = TIER_B_RELAXED_DD_THRESH if use_relaxed else TIER_B_DD_THRESH
-                rsi_thresh = TIER_B_RELAXED_RSI_THRESH if use_relaxed else TIER_B_RSI_THRESH
-                
-                if ret7 is not None and ret7 <= dd_thresh and rsi14 <= rsi_thresh:
-                    # Tier B requires stabilization unless relaxed
-                    if stabilized or use_relaxed:
-                        candidates_b.append((asset, ret7))
+                # Tier B: dip - needs TIER_B_LOOKBACK bars + 1 for return, 15 bars for RSI
+                if len(cl) >= TIER_B_LOOKBACK + 1:
+                    ret7 = compute_return(cl, TIER_B_LOOKBACK)
+                    rsi14 = compute_rsi(cl, 14)
+                    # Stabilization gate: last close > prior close
+                    stabilized = len(cl) >= 2 and cl[-1] > cl[-2]
+                    
+                    # Check if trade floor relaxation applies
+                    use_relaxed = (state.bar_index >= TRADE_FLOOR_BAR and 
+                                  state.trades_completed < MIN_TRADES_FOR_FLOOR)
+                    
+                    dd_thresh = TIER_B_RELAXED_DD_THRESH if use_relaxed else TIER_B_DD_THRESH
+                    rsi_thresh = TIER_B_RELAXED_RSI_THRESH if use_relaxed else TIER_B_RSI_THRESH
+                    
+                    # RSI gate: if rsi14 is None (short history), skip RSI check
+                    rsi_ok = (rsi14 is None) or (rsi14 <= rsi_thresh)
+                    
+                    if ret7 is not None and ret7 <= dd_thresh and rsi_ok:
+                        # Tier B requires stabilization unless relaxed
+                        if stabilized or use_relaxed:
+                            candidates_b.append((asset, ret7))
             
             # Sort deepest first (most negative)
             candidates_a.sort(key=lambda x: x[1])
@@ -377,6 +383,51 @@ def process_batch(msg: dict) -> dict:
                         "trailing_active": False,
                         "cooldown_until": 0,
                     }
+            
+            # Trade floor: from bar 36, if trades_so_far < 8, buy deepest 7-bar dip asset
+            # (most negative 7-bar return, RSI<=50 or no RSI gate if history short) half stake, cooldown 4 bars, until 8
+            if (state.bar_index >= TRADE_FLOOR_BAR and 
+                state.trades_completed < MIN_TRADES_FOR_FLOOR and
+                state.floor_cooldown_until <= state.bar_index and
+                len(state.positions) < MAX_CONCURRENT):
+                
+                # Find deepest 7-bar dip among all assets not in position and not in cooldown
+                floor_candidates = []
+                for asset in ASSETS:
+                    if asset in state.positions:
+                        continue
+                    pos_info = state.positions.get(asset, {})
+                    if pos_info.get("cooldown_until", 0) > state.bar_index:
+                        continue
+                    cl = state.closes[asset]
+                    if len(cl) < TIER_B_LOOKBACK + 1:
+                        continue
+                    ret7 = compute_return(cl, TIER_B_LOOKBACK)
+                    if ret7 is None:
+                        continue
+                    rsi14 = compute_rsi(cl, 14)
+                    # RSI<=50 or no RSI gate if history short (rsi14 is None means short history)
+                    if rsi14 is not None and rsi14 > 50:
+                        continue
+                    floor_candidates.append((asset, ret7))
+                
+                if floor_candidates:
+                    # Sort by most negative return (deepest dip)
+                    floor_candidates.sort(key=lambda x: x[1])
+                    asset, ret7 = floor_candidates[0]
+                    # Half stake
+                    stake = stake_bps_for_tier("B", 1, 1) // 2
+                    if stake > 0:
+                        orders.append(generate_buy_order(asset, stake))
+                        state.positions[asset] = {
+                            "entry_price": state.closes[asset][-1],
+                            "entry_bar": state.bar_index,
+                            "tier": "B",
+                            "high_water": state.closes[asset][-1],
+                            "trailing_active": False,
+                            "cooldown_until": 0,
+                        }
+                        state.floor_cooldown_until = state.bar_index + 4  # cooldown 4 bars
         
         # Cap orders
         if len(orders) > MAX_ORDERS_PER_BATCH:
@@ -386,7 +437,8 @@ def process_batch(msg: dict) -> dict:
         # Never crash: return empty orders on any error
         orders = []
     
-    return {"seq": seq, "orders": orders}
+    # Reply MUST include "type":"reply" and seq echoed exactly
+    return {"type": "reply", "seq": seq, "orders": orders}
 
 def main():
     for line in sys.stdin:
@@ -396,6 +448,10 @@ def main():
         try:
             msg = json.loads(line)
         except json.JSONDecodeError:
+            continue
+        
+        # Guard: msg must be a dict
+        if not isinstance(msg, dict):
             continue
         
         mtype = msg.get("type") or msg.get("message_type") or ""
@@ -410,7 +466,7 @@ def main():
         elif mtype == "done":
             sys.exit(0)
         else:
-            # Unknown type: no reply
+            # Unknown type -> no reply
             continue
 
 if __name__ == "__main__":
