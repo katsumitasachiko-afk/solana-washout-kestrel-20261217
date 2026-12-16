@@ -16,13 +16,11 @@ from collections import deque
 # ─── Constants ──────────────────────────────────────────────────────────────
 ASSETS = ("FARTCOIN", "JITOSOL", "POPCAT", "RAY", "SOL", "WETH", "WIF")
 TIER_A_LOOKBACK = 33
-TIER_A_DD_THRESH = -0.08      # -8%
-TIER_A_RSI_THRESH = 32
+TIER_A_DD_THRESH = -0.07      # -7%
+TIER_A_RSI_THRESH = 35
 TIER_B_LOOKBACK = 7
-TIER_B_DD_THRESH = -0.04      # -4%
-TIER_B_RSI_THRESH = 38
-TIER_B_RELAXED_DD_THRESH = -0.025  # -2.5%
-TIER_B_RELAXED_RSI_THRESH = 45
+TIER_B_DD_THRESH = -0.03      # -3%
+TIER_B_RSI_THRESH = 42
 MAX_CONCURRENT = 3
 BASE_STAKE_BPS = 2000         # 20%
 MAX_STAKE_BPS = 2500          # 25%
